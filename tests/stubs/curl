@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Test stub for curl: IPv4 lookup works, IPv6 lookup fails with an HTTP error.
+for a in "$@"; do url=$a; done
+case $url in
+  https://myipv4.addr.tools/plain) echo 203.0.113.5 ;;
+  https://ipinfo.io/*/org)         echo "AS64500 Example ISP" ;;
+  *)                               exit 22 ;;
+esac

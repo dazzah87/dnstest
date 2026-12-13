@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Test stub for ping.
+echo "10 packets transmitted, 10 received, 0% packet loss"
+echo "round-trip min/avg/max/stddev = 10.1/12.6/15.0/1.0 ms"

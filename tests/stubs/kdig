@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Test stub for kdig. DoQ is "not compiled in"; DoT to wurzn fails the TLS handshake.
+# STUB_KDIG_UNSUPPORTED=1 makes every protocol unsupported.
+[ "${1:-}" = -V ] && { echo "kdig (Knot DNS), version 0.0-stub"; exit 0; }
+ip="" dom="" proto=Do53
+for a in "$@"; do
+  case $a in @*) ip=${a#@} ;; +tls) proto=DoT ;; +https=*) proto=DoH ;; +quic) proto=DoQ ;; +*|A) ;; *) dom=$a ;; esac
+done
+if [ "${STUB_KDIG_UNSUPPORTED:-}" = 1 ] || [ $proto = DoQ ]; then echo ";; ERROR: invalid option: +quic"; exit 1; fi
+if [ $proto = DoT ] && [ "$ip" = 159.69.155.94 ]; then
+  echo ";; WARNING: TLS, handshake failed"; echo ";; ERROR: failed to query server $ip@853(TCP)"; exit 1
+fi
+st=NOERROR ans=93.184.216.34
+case $dom in
+  dnssec-failed.org|sigfail.verteiltesysteme.net) st=SERVFAIL ans="" ;;
+  app-measurement.com) [ "$ip" = 162.55.58.40 ] || ans=0.0.0.0 ;;
+esac
+[ $proto != Do53 ] && echo ";; TLS session (TLS1.3)-(ECDHE-X25519)-(AES-256-GCM)"
+echo ";; ->>HEADER<<- opcode: QUERY; status: $st; id: 1"
+[ -n "$ans" ] && printf '\n;; ANSWER SECTION:\n%s.\t300\tIN\tA\t%s\n\n' "$dom" "$ans"
+exit 0
