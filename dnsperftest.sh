@@ -31,7 +31,7 @@ done
 unset _d
 export PATH
 
-VERSION="2.3.1"
+VERSION="2.4.0"
 SCRIPT_NAME=${0##*/}
 # When piped into bash (curl ... | bash), $0 is the shell, not the script.
 case $SCRIPT_NAME in bash|sh|-bash) SCRIPT_NAME="dnsperftest.sh" ;; esac
@@ -109,7 +109,7 @@ Usage:
 
 Benchmark options:
   --sort fastest|slowest   sort by average latency (default: fastest);
-                           providers with failed domains are always listed last
+                           unreliable providers are always listed last
   --repeat N               run the full domain x provider matrix N times (default: 1)
   --timeout SEC            per-query timeout in whole seconds (default: 2)
   --quick                  latency only: skip DNSSEC audit, ECS check and IP lookup
@@ -124,10 +124,11 @@ Benchmark examples:
 
 Benchmark output:
   One column per test domain (median of the successful queries with --repeat),
-  Average (mean of those values), Rating and Privacy (ECS). A provider with a
-  failed domain is rated "Unreliable". The resolver your system uses is added
-  as "System". Below the table: a summary, DNSSEC audit results and reference
-  values. JSON output is an object with version, timestamp and a results list.
+  Average (mean of those values), Rating and Privacy (ECS). A provider is
+  "Unreliable" if a domain never answered or more than 10% of its queries
+  failed. The resolver your system uses is added as "System". Below the table:
+  a summary, DNSSEC audit results and reference values. JSON output is an
+  object with version, timestamp and a results list.
 
 Check mode:
   Tests every DNS server over Do53, DoT, DoH and DoQ (IPv4 and IPv6):
@@ -250,7 +251,7 @@ dnssec_audit() {
       if [ -z "$st" ]; then
         msg="? no response"
       elif [ -z "$opt" ]; then
-        { [ "$st" = NOERROR ] && [ "$ans" = 1 ]; } || msg="- valid zone did not resolve ($st)"
+        { [ "$st" = NOERROR ] && [ "$ans" = 1 ]; } || msg="? valid zone did not resolve ($st)"
       else
         case $st in
           SERVFAIL) ;;
@@ -329,18 +330,20 @@ system_nameservers() {
   [ -r "$conf" ] || return 0
   ns=$(awk '$1 == "nameserver" {print $2}' "$conf")
   # systemd-resolved stub: ask resolvectl for the real upstream servers.
-  if [ "$ns" = 127.0.0.53 ] && [ -z "${DNSPERF_RESOLV_CONF:-}" ] && command -v resolvectl >/dev/null 2>&1; then
-    resolvectl dns 2>/dev/null </dev/null | tr ' ' '\n' | grep -E '^([0-9]+\.){3}[0-9]+$|^[0-9A-Fa-f:]+$'
+  # Entries can carry a port and a DoT server name: 1.1.1.1:853#one.one.one.one, [2606::1]:853
+  if [ "$(head -n1 <<<"$ns")" = 127.0.0.53 ] && command -v resolvectl >/dev/null 2>&1; then
+    resolvectl dns 2>/dev/null </dev/null | tr ' ' '\n' |
+      sed -E 's/#.*//; s/^\[([^]]*)\](:[0-9]+)?$/\1/; s/^(([0-9]+\.){3}[0-9]+):[0-9]+$/\1/' |
+      grep -E '^([0-9]+\.){3}[0-9]+$|^[0-9A-Fa-f:]+$'
   fi
   printf '%s\n' "$ns"
 }
 
-# Adds "System" (and "System-v6") for the resolver in use, unless it is already listed.
+# Prints "System <v4> <v6>": the first usable nameserver of each family ("-" if none).
 system_line() {
   local ns v4="-" v6="-"
   while read -r ns; do
     ns=${ns%%%*}   # drop an IPv6 zone index such as %en0
-    case $PROVIDERS$HAGEZI_SERVERS in *[[:space:]]"$ns"[[:space:]]*) continue ;; esac
     if [[ $ns =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
       [ "$v4" = - ] && v4=$ns
     elif [[ $ns =~ ^[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}$ ]]; then
@@ -349,6 +352,13 @@ system_line() {
     fi
   done <<< "$(system_nameservers)"
   [ "$v4$v6" = "--" ] || echo "System $v4 $v6"
+}
+
+# True if IP $1 appears as a whole word in list $2.
+is_listed() {
+  [ "$1" != - ] || return 1
+  case " ${2//$'\n'/ } " in *" $1 "*) return 0 ;; esac
+  return 1
 }
 
 load_lists() {
@@ -373,7 +383,16 @@ load_lists() {
   while read -r name v4 v6 lbl; do
     [ -n "$name" ] && list+=$'\n'"HaGeZi-$lbl $v4 $v6"
   done <<< "$HAGEZI_SERVERS"
-  [ "$DO_SYSTEM" = 1 ] && list+=$'\n'"$(system_line)"
+  # The system resolver: added as "System", or marked if it is already in the list.
+  system_ips=" "
+  if [ "$DO_SYSTEM" = 1 ]; then
+    read -r name v4 v6 <<< "$(system_line)"
+    [ "$v4" != - ] && system_ips+="$v4 "
+    [ "$v6" != - ] && system_ips+="$v6 "
+    is_listed "$v4" "$list" && v4=-
+    is_listed "$v6" "$list" && v6=-
+    [ "$v4$v6" = "--" ] || list+=$'\n'"System $v4 $v6"
+  fi
 
   provider_names=(); provider_ips=()
   while read -r name v4 v6; do
@@ -389,7 +408,7 @@ load_lists() {
 measure() {
   local pass di pi k d output rc ttime n=0 re_qt='Query time: ([0-9]+)'
   local total=$((REPEAT_COUNT * totaldomains * totalproviders))
-  samples=(); count_timeout=()
+  samples=(); count_timeout=(); failed_q=()
 
   for (( pass=1; pass<=REPEAT_COUNT; pass++ )); do
     for (( di=0; di<totaldomains; di++ )); do
@@ -408,10 +427,11 @@ measure() {
         [[ $output =~ $re_qt ]] && ttime=${BASH_REMATCH[1]}
         rcode_of "$output"
 
-        if is_timeout "$rc" "$output"; then
-          count_timeout[$k]=$(( ${count_timeout[$k]:-0} + 1 ))
-        elif [ -n "$ttime" ] && [ "$RCODE" = NOERROR ]; then
+        if [ -n "$ttime" ] && [ "$RCODE" = NOERROR ] && ! is_timeout "$rc" "$output"; then
           samples[$k]="${samples[$k]:-}$ttime "
+        else
+          failed_q[$pi]=$(( ${failed_q[$pi]:-0} + 1 ))
+          is_timeout "$rc" "$output" && count_timeout[$k]=$(( ${count_timeout[$k]:-0} + 1 ))
         fi
       done
     done
@@ -445,7 +465,7 @@ median() {
 
 aggregate() {
   local pi di k n sum v timedout
-  cell_val=(); avg=(); failed=(); ecs_val=(); dnssec_val=(); best_idx=-1
+  cell_val=(); avg=(); failed=(); unreliable=(); ecs_val=(); dnssec_val=(); best_idx=-1
 
   for (( pi=0; pi<totalproviders; pi++ )); do
     n=0; sum=0; timedout=0
@@ -464,12 +484,14 @@ aggregate() {
     done
 
     failed[$pi]=$((totaldomains - n))
+    failed_q[$pi]=${failed_q[$pi]:-0}
+    # Unreliable: a domain never answered, or more than 10% of all queries failed.
+    unreliable[$pi]=0
+    if [ "${failed[$pi]}" -gt 0 ] || [ $(( failed_q[pi] * 10 )) -gt $(( REPEAT_COUNT * totaldomains )) ]; then
+      unreliable[$pi]=1
+    fi
     if [ "$n" -gt 0 ]; then
       avg[$pi]=$(( (sum + n / 2) / n ))
-      if [ "$best_idx" -lt 0 ] || [ "${failed[$pi]}" -lt "${failed[$best_idx]}" ] ||
-         { [ "${failed[$pi]}" -eq "${failed[$best_idx]}" ] && [ "${avg[$pi]}" -lt "${avg[$best_idx]}" ]; }; then
-        best_idx=$pi
-      fi
     elif [ "$timedout" = 1 ]; then
       avg[$pi]=timeout
     else
@@ -489,22 +511,27 @@ aggregate() {
       fi
     fi
   done
+
+  # Best = first in fastest order, if it answered at all.
+  pi=$(sort_mode=fastest sorted_order | head -n1)
+  case ${avg[$pi]:-} in ''|*[!0-9]*) ;; *) best_idx=$pi ;; esac
+  return 0
 }
 
-# Providers with fewer failed domains always come first, then by average latency.
+# Order: fewest failed domains, then reliable before unreliable, then by average latency.
 sorted_order() {
-  local pi key flags="-k2,2n"
-  [ "$sort_mode" = slowest ] && flags="-k2,2nr"
+  local pi key flags="-k3,3n"
+  [ "$sort_mode" = slowest ] && flags="-k3,3nr"
   for (( pi=0; pi<totalproviders; pi++ )); do
     case ${avg[$pi]} in ''|*[!0-9]*) key=99999999 ;; *) key=${avg[$pi]} ;; esac
-    echo "${failed[$pi]} $key $pi"
-  done | sort -k1,1n $flags -k3,3n | cut -d' ' -f3
+    echo "${failed[$pi]} ${unreliable[$pi]} $key $pi"
+  done | sort -k1,1n -k2,2n $flags -k4,4n | cut -d' ' -f4
 }
 
-# Rating of a provider: the latency rating, or "Unreliable" if a domain failed.
+# Rating of a provider: the latency rating, or "Unreliable" (see aggregate).
 rate_provider() {
   rate "${avg[$1]}"
-  if [ "${failed[$1]}" -gt 0 ] && [ "$RATING" != "-" ]; then RATING="Unreliable"; VC=$C_RED; fi
+  if [ "${unreliable[$1]}" = 1 ]; then RATING="Unreliable"; VC=$C_RED; fi
 }
 
 print_table() {
@@ -594,14 +621,14 @@ print_summary() {
   local pi sys=-1
   [ "$best_idx" -ge 0 ] || return 0
   for (( pi=0; pi<totalproviders; pi++ )); do
-    case ${provider_names[$pi]} in System|System-v6) [ $sys -lt 0 ] && sys=$pi ;; esac
+    case $system_ips in *" ${provider_ips[$pi]} "*) [ $sys -lt 0 ] && sys=$pi ;; esac
   done
   echo
   summary_text "$best_idx"
-  if [ "${failed[$best_idx]}" -eq 0 ]; then
+  if [ "${unreliable[$best_idx]}" = 0 ]; then
     printf '%sFastest reliable resolver:%s %s%s%s\n' "$C_BOLD" "$C_RESET" "$C_CYAN" "$SUMMARY" "$C_RESET"
   else
-    printf '%sNo resolver answered every domain.%s Best result: %s\n' "$C_BOLD" "$C_RESET" "$SUMMARY"
+    printf '%sNo fully reliable resolver.%s Best result: %s\n' "$C_BOLD" "$C_RESET" "$SUMMARY"
   fi
   if [ $sys -ge 0 ] && [ $sys != "$best_idx" ]; then
     summary_text "$sys"
@@ -615,7 +642,7 @@ print_legend() {
     echo "'Strict' = No ECS (EDNS Client Subnet) information is sent."
     echo "'Sent' = Part of your client subnet is shared via ECS."
   fi
-  echo "'Unreliable' = At least one test domain failed (error/timeout); listed below the others."
+  echo "'Unreliable' = A test domain never answered, or more than 10% of the queries failed; listed below the others."
   echo
   printf '%s--- DNS Resolution Reference Values ---%s\n' "$C_BOLD" "$C_RESET"
   printf '%-10s %-12s %s\n' "< 20ms"    "Excellent" "Very fast response, often due to a nearby resolver and/or a warm cache."
@@ -665,8 +692,8 @@ print_json() {
     printf '},"average":'
     json_val "${avg[$pi]}"
     rate_provider "$pi"
-    printf ',"failed":%d,"rating":"%s","privacy":"%s","dnssec":"%s"}' \
-      "${failed[$pi]}" "$RATING" "${ecs_val[$pi]}" "${dnssec_val[$pi]}"
+    printf ',"failed":%d,"failed_queries":%d,"rating":"%s","privacy":"%s","dnssec":"%s"}' \
+      "${failed[$pi]}" "${failed_q[$pi]}" "$RATING" "${ecs_val[$pi]}" "${dnssec_val[$pi]}"
   done
   printf '\n  ]\n}\n'
 }

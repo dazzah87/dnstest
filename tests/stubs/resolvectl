@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Test stub for resolvectl: upstreams with DoT port/SNI notation.
+[ "${1:-}" = dns ] || exit 1
+echo "Global:"
+echo "Link 2 (eth0): 192.0.2.54:853#dns.example [2001:db8::53]:853#dns.example"
+echo "Link 3 (wg0): 1.1.1.1#one.one.one.one"
