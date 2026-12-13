@@ -21,7 +21,7 @@ jobs:
         with:
           persist-credentials: false
       - name: ShellCheck
-        run: shellcheck --severity=warning dnsperftest.sh tests/stubs/*
+        run: shellcheck --severity=warning dnsperftest.sh tests/stubs/* tests/stubs-darwin/*
 
   smoke:
     strategy:
@@ -41,10 +41,10 @@ jobs:
           /bin/bash dnsperftest.sh --version
       - name: Invalid arguments exit with 2
         run: |
-          set +e
-          /bin/bash dnsperftest.sh --repeat 0; test $? -eq 2
-          /bin/bash dnsperftest.sh bogus; test $? -eq 2
-          /bin/bash dnsperftest.sh check bogus; test $? -eq 2
+          for args in "--repeat 0" "bogus" "check bogus"; do
+            rc=0; /bin/bash dnsperftest.sh $args || rc=$?
+            [ "$rc" -eq 2 ] || { echo "expected exit 2 for '$args', got $rc"; exit 1; }
+          done
 
   test:
     strategy:

@@ -1,5 +1,27 @@
 # Changelog
 
+## 2.4.0 - 2026-12-13
+
+### Changed
+- "Unreliable" now also covers flaky resolvers: more than 10% failed queries (e.g. 2 of 3
+  timeouts with `--repeat 3`) makes a resolver Unreliable even if every domain answered at least
+  once. Resolvers that never answered are now rated Unreliable too (was `-`).
+- JSON results have a new `failed_queries` field.
+- A valid DNSSEC test zone that does not resolve counts as inconclusive (`?`), not as
+  "does not validate DNSSEC".
+
+### Fixed
+- System resolver: if your primary resolver is already in the list (e.g. 8.8.8.8), the secondary
+  one is no longer shown as "System"; the summary points to the listed row instead.
+- System resolver behind systemd-resolved: `resolvectl` entries with port or DoT name
+  (`1.1.1.1:853#one.one.one.one`, `[2001:db8::53]:853`) are recognised.
+- CI: the exit-code checks for invalid arguments could pass even if two of three failed.
+- README pointed to an outdated version.
+
+### Tests
+- 23 tests (was 16): flaky resolvers, even-count median, full `--sort slowest` order, ECS NOERROR
+  without answer, JSON with `--quick`, `scutil --dns` on macOS, `resolvectl`, listed system resolver.
+
 ## 2.3.1 - 2026-12-13
 
 ### Security

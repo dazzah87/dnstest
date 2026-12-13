@@ -29,13 +29,13 @@ Piping a script into `bash` runs whatever is on `main` at that moment. The safer
 download a released version, read it, then run it:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/dazzah87/dnstest/v2.3.0/dnsperftest.sh
+curl -fsSLO https://raw.githubusercontent.com/dazzah87/dnstest/v2.4.0/dnsperftest.sh
 less dnsperftest.sh
 chmod +x dnsperftest.sh
 ./dnsperftest.sh
 ```
 
-Replace `v2.3.0` with the release you want (see [Releases](https://github.com/dazzah87/dnstest/releases)).
+Replace `v2.4.0` with the release you want (see [Releases](https://github.com/dazzah87/dnstest/releases)).
 
 ## Privacy
 
@@ -93,14 +93,16 @@ Your current resolver:     System (192.168.1.1): 25.10ms, Very good, validates D
 
 - **System** is the resolver your computer uses right now (from `scutil --dns` on macOS,
   `/etc/resolv.conf` or `resolvectl` on Linux), so you can see whether switching is worth it.
-  It is skipped if it is already in the list; `--no-system` leaves it out.
+  If it is already in the list (e.g. 1.1.1.1), no extra row is added and the summary points to
+  that row; `--no-system` leaves it out.
 - Each domain column shows the **median** of its successful queries, which matters with
   `--repeat`: a single slow outlier no longer distorts the value.
 - **Average** is the mean of those values over the domains that resolved.
 - **Rating** follows the reference values printed below the table (Excellent < 20 ms,
   Very good 20–50 ms, OK 50–100 ms, Average 100–120 ms, Slow 120–200 ms, Very slow > 200 ms).
-  A resolver where at least one domain failed (`error` or `timeout`) is rated **Unreliable**
-  and listed after all fully working resolvers.
+  A resolver is rated **Unreliable** if a domain never answered (`error` or `timeout`) or if
+  more than 10% of its queries failed (relevant with `--repeat`). Unreliable resolvers are
+  listed after all reliable ones.
 - **Privacy** is `Strict` if no EDNS Client Subnet is passed on, `Sent` if part of your subnet
   is shared, and `n/a` if the test query got no usable answer.
 - The **DNSSEC audit** queries signed test zones from [dnscheck.tools](https://dnscheck.tools)
@@ -113,7 +115,7 @@ Your current resolver:     System (192.168.1.1): 25.10ms, Very good, validates D
 
 ```json
 {
-  "version": "2.3.0",
+  "version": "2.4.0",
   "timestamp": "2026-12-13T18:30:00Z",
   "mode": "ipv4",
   "repeat": 1,
@@ -121,12 +123,13 @@ Your current resolver:     System (192.168.1.1): 25.10ms, Very good, validates D
   "statistic": "median",
   "results": [
     {"provider":"Cloudflare","ip":"1.1.1.1","results":{"amazon.de":12.0,"...":11.0},
-     "average":11.8,"failed":0,"rating":"Excellent","privacy":"Strict","dnssec":"pass"}
+     "average":11.8,"failed":0,"failed_queries":0,"rating":"Excellent","privacy":"Strict","dnssec":"pass"}
   ]
 }
 ```
 
-`failed` is the number of domains without any successful answer. `dnssec` is `pass`, `fail`,
+`failed` is the number of domains without any successful answer, `failed_queries` the number of
+failed queries over all passes. `dnssec` is `pass`, `fail`,
 `inconclusive` or `n/a` (audit skipped).
 
 ## HaGeZi DNS check

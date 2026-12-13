@@ -25,7 +25,7 @@ row() { printf '%s\n' "$output" | awk -v n="$1" '/^Provider/ {h=NR} h && NR==h+n
   [[ $output == *"--no-system"* ]]
   perf --version
   [ "$status" -eq 0 ]
-  [[ $output == *"2.3.1"* ]]
+  [[ $output == *"2.4.0"* ]]
 }
 
 @test "invalid arguments exit 2" {
@@ -46,10 +46,24 @@ row() { printf '%s\n' "$output" | awk -v n="$1" '/^Provider/ {h=NR} h && NR==h+n
   [ "$last" = Quad9 ]
 }
 
-@test "slowest sort still lists failing resolvers last" {
+@test "slowest sort: slowest reliable first, unreliable last" {
   perf --no-ip --sort slowest
-  [ "$(row 1)" != Google ]
-  [ "$(row 1)" != Quad9 ]
+  [ "$(row 1)" = OpenDNS ]
+  rows=$(printf '%s\n' "$output" | awk '/^Provider/ {h=1; next} h && NF==0 {exit} h {print $1}')
+  [ "$(printf '%s\n' "$rows" | tail -n2 | tr '\n' ' ')" = "Google Quad9 " ]
+}
+
+@test "a resolver that never answered is rated Unreliable" {
+  perf --no-ip csv
+  [[ $(printf '%s\n' "$output" | grep '^Quad9,') == *,timeout,Unreliable,* ]]
+}
+
+@test "--repeat: more than 10% failed queries makes a resolver Unreliable" {
+  # AdGuard times out on the first of 3 queries per domain: 33% failed, but every domain answered
+  STUB_FLAKY=1 perf --quick csv --repeat 3
+  line=$(printf '%s\n' "$output" | grep '^AdGuard-DNS,')
+  [[ $line == *,Unreliable,* ]]
+  [[ $line != *timeout* ]]
 }
 
 @test "summary names the fastest reliable resolver and the system resolver" {
@@ -61,6 +75,7 @@ row() { printf '%s\n' "$output" | awk -v n="$1" '/^Provider/ {h=NR} h && NR==h+n
 
 @test "ECS: Strict only for a real answer" {
   perf --no-ip csv
+  [[ $(printf '%s\n' "$output" | grep '^ControlD,') == *,n/a ]]   # NOERROR without answer
   [[ $(printf '%s\n' "$output" | grep '^Cloudflare,') == *,Strict ]]
   [[ $(printf '%s\n' "$output" | grep '^Google,') == *,Sent ]]
   [[ $(printf '%s\n' "$output" | grep '^OpenDNS,') == *,n/a ]]
@@ -73,6 +88,12 @@ row() { printf '%s\n' "$output" | awk -v n="$1" '/^Provider/ {h=NR} h && NR==h+n
   ! grep -q ' badsig-' "$STUB_LOG"
   [[ $output != *"Cloudflare (1.1.1.1):"$'\n'"  -"* ]]
   [[ $output == *"OpenDNS (208.67.222.222):"* ]]
+}
+
+@test "--repeat with an even count uses the mean of the middle values" {
+  # apple.com on 1.1.1.1 answers 10, then 50 ms: median 30
+  perf --quick csv --repeat 2
+  [ "$(printf '%s\n' "$output" | grep '^Cloudflare,' | cut -d, -f4)" = 30.00 ]
 }
 
 @test "--repeat uses the median" {
@@ -89,14 +110,22 @@ row() { printf '%s\n' "$output" | awk -v n="$1" '/^Provider/ {h=NR} h && NR==h+n
   run python3 - "$BATS_TEST_TMPDIR/out.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
-assert d["version"] == "2.3.1" and d["statistic"] == "median" and d["repeat"] == 1
+assert d["version"] == "2.4.0" and d["statistic"] == "median" and d["repeat"] == 1
 r = {x["provider"]: x for x in d["results"]}
 assert r["Cloudflare"]["failed"] == 0 and r["Cloudflare"]["dnssec"] == "pass"
 assert r["Google"]["failed"] == 9 and r["Google"]["rating"] == "Unreliable"
 assert r["OpenDNS"]["dnssec"] == "fail"
 assert r["Quad9"]["dnssec"] == "inconclusive"
 assert r["System"]["ip"] == "192.0.2.53"
+assert r["Quad9"]["failed_queries"] == 10
 PY
+  [ "$status" -eq 0 ]
+}
+
+@test "JSON with --quick: DNSSEC n/a" {
+  perf --quick json
+  printf '%s\n' "$output" > "$BATS_TEST_TMPDIR/out.json"
+  run python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert all(x["dnssec"]=="n/a" for x in d["results"])' "$BATS_TEST_TMPDIR/out.json"
   [ "$status" -eq 0 ]
 }
 
@@ -149,4 +178,25 @@ PY
   DNSPERF_RESOLV_CONF="$ROOT/tests/fixtures/resolv-malformed.conf" perf --quick all csv
   [[ $output != *System* ]]
   [[ $output != *pwned* ]]
+}
+
+@test "system resolver already listed: no extra row, summary points to it" {
+  # resolv.conf: 8.8.8.8 (listed as Google) first, 192.168.1.1 second
+  DNSPERF_RESOLV_CONF="$ROOT/tests/fixtures/resolv-google.conf" perf --quick
+  [[ $output != *"System "* ]]
+  [[ $output != *192.168.1.1* ]]
+  [[ $output == *"Your current resolver:     Google (8.8.8.8)"* ]]
+}
+
+@test "system resolver behind systemd-resolved: resolvectl with port and SNI" {
+  DNSPERF_RESOLV_CONF="$ROOT/tests/fixtures/resolv-stub.conf" perf --quick all csv
+  [[ $output == *"System,192.0.2.54,"* ]]
+  [[ $output == *"System-v6,2001:db8::53,"* ]]
+}
+
+@test "system resolver on macOS: scutil --dns" {
+  unset DNSPERF_RESOLV_CONF
+  PATH="$ROOT/tests/stubs-darwin:$PATH" perf --quick csv
+  [[ $output == *"System,192.0.2.60,"* ]]
+  [ "$(printf '%s\n' "$output" | grep -c '^System')" -eq 1 ]
 }

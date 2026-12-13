@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Test stub: pretend to be macOS.
+echo Darwin

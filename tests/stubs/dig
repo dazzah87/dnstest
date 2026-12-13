@@ -4,6 +4,8 @@
 #   8.8.8.8      only microsoft.com resolves, sends ECS, does not validate DNSSEC
 #   9.9.9.9      always times out
 #   192.0.2.53   the "system" resolver from tests/fixtures/resolv.conf
+#   94.140.14.140  with STUB_FLAKY=1: times out on the first query of each domain
+#   76.76.2.0    answers the ECS test with NOERROR but no answer
 #   others       resolve everything in 30+ ms, ECS test SERVFAIL, no DNSSEC validation
 ip="" dom="" type=A
 for a in "$@"; do
@@ -28,6 +30,7 @@ case $dom in
     case $ip in
       1.1.1.1|192.0.2.53) ok 10 '"172.70.1.1"' ;;
       8.8.8.8)            ok 10 '"edns0-client-subnet 203.0.113.0/24"' ;;
+      76.76.2.0)          status NOERROR ;;
       *)                  status SERVFAIL ;;
     esac
     exit 0 ;;
@@ -54,5 +57,11 @@ case $ip in
     fi ;;
   8.8.8.8)    if [ "$dom" = microsoft.com ]; then ok 1 1.2.3.4; else status SERVFAIL; fi ;;
   192.0.2.53) ok 25 1.2.3.4 ;;
+  94.140.14.140)
+    if [ "${STUB_FLAKY:-}" = 1 ] && [ ! -e "$STUB_STATE/flaky-$dom" ]; then
+      touch "$STUB_STATE/flaky-$dom"
+      echo ";; communications error to $ip#53: timed out"; exit 9
+    fi
+    ok $((30 + ${#dom})) 1.2.3.4 ;;
   *)          ok $((30 + ${#dom})) 1.2.3.4 ;;
 esac
