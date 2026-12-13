@@ -1,11 +1,40 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# dnsperftest.sh - DNS resolver benchmark and HaGeZi DNS check
+#
+# Contains code from dnsperftest.sh and hagezi-dns-check.sh by HaGeZi
+# (https://github.com/hagezi/dns-servers), which are based on dnsperftest
+# by CleanBrowsing (https://github.com/cleanbrowsing/dnsperftest).
+# Copyright (C) 2018 - 2022 CleanBrowsing Inc.
+# Copyright (C) 2026 HaGeZi
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License version 3 as
+# published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 set -u
 export LC_ALL=C
-export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/homebrew/bin"
 
-VERSION="2.1.0"
+# Append common tool locations (Homebrew, MacPorts) without dropping the user's PATH.
+for _d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin /opt/homebrew/bin /opt/local/bin; do
+  case ":${PATH:-}:" in *":$_d:"*) ;; *) PATH="${PATH:+$PATH:}$_d" ;; esac
+done
+unset _d
+export PATH
+
+VERSION="2.2.0"
 SCRIPT_NAME=${0##*/}
+# When piped into bash (curl ... | bash), $0 is the shell, not the script.
+case $SCRIPT_NAME in bash|sh|-bash) SCRIPT_NAME="dnsperftest.sh" ;; esac
 EXIT_OK=0; EXIT_FAIL=1; EXIT_USAGE=2; EXIT_DEPS=3
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -18,16 +47,18 @@ else
   C_ORANGE=""; C_RED=""; C_BRED=""; C_CYAN=""
 fi
 
-TMP_DIR=""
+TMP_DIR=""; show_progress=0
 cleanup() {
   local pids
+  [ "$show_progress" = 1 ] && printf '\r%*s\r' 110 "" >&2
   pids=$(jobs -p 2>/dev/null)
   [ -n "$pids" ] && kill $pids 2>/dev/null
   [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR"
   return 0
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 mode="ipv4"; format="table"; sort_mode="fastest"
 DO_AUDIT=1; DO_IP=1
@@ -64,7 +95,7 @@ tiktok.com
 wikipedia.org
 "
 
-DNSSEC_TESTS=("Valid|" "Invalid|badsig-" "Expired|expiredsig-" "Missing|nosig-")
+DNSSEC_TESTS=("Valid|" "Invalid|badsig" "Expired|expiredsig" "Missing|nosig")
 DNSSEC_ALGOS=("13:ECDSA P-256" "14:ECDSA P-384" "15:Ed25519")
 
 usage() {
@@ -77,7 +108,8 @@ Usage:
   $SCRIPT_NAME -h|--help | -V|--version
 
 Benchmark options:
-  --sort fastest|slowest   sort by average latency (default: fastest)
+  --sort fastest|slowest   sort by average latency (default: fastest);
+                           providers with failed domains are always listed last
   --repeat N               run the full domain x provider matrix N times (default: 1)
   --timeout SEC            per-query timeout in whole seconds (default: 2)
   --quick                  latency only: skip DNSSEC audit, ECS check and IP lookup
@@ -91,7 +123,8 @@ Benchmark examples:
 
 Benchmark output:
   One column per test domain, Average (mean of the successful queries), Rating
-  and Privacy (ECS). Below the table: DNSSEC audit results and reference values.
+  and Privacy (ECS). A provider with a failed domain is rated "Unreliable".
+  Below the table: DNSSEC audit results and reference values.
 
 Check mode:
   Tests every DNS server over Do53, DoT, DoH and DoQ (IPv4 and IPv6):
@@ -136,7 +169,7 @@ has_ipv6() {
     route -n get -inet6 "$target" >/dev/null 2>&1; return $?
   fi
   [ -n "${dig_cmd:-}" ] || return 0
-  "$dig_cmd" +short +tries=1 +time=2 @"$target" www.google.com 2>/dev/null | grep -q '^[0-9]'
+  "$dig_cmd" +short +tries=1 +time=2 @"$target" www.google.com 2>/dev/null </dev/null | grep -q '^[0-9]'
 }
 
 run_query() {
@@ -152,14 +185,16 @@ run_query() {
 
 is_timeout() {
   [ "$1" -eq 124 ] && return 0
-  [ "$dig_cmd" = "dig" ] && [ "$1" -eq 9 ] && return 0
-  case "$2" in *"timed out"*) return 0 ;; esac
+  case "$2" in *"timed out"*|*"Could not send or receive"*) return 0 ;; esac
   return 1
 }
 
+# Sets RCODE to the response code (dig "status:", drill "rcode:"), empty if none.
 rcode_of() {
-  printf '%s\n' "$1" | awk 'match($0, /(status|rcode): [A-Z]+/) {
-    s = substr($0, RSTART, RLENGTH); sub(/.*: /, "", s); print s; exit }'
+  local re='(status|rcode): ([A-Z]+)'
+  RCODE=""
+  [[ $1 =~ $re ]] && RCODE=${BASH_REMATCH[2]}
+  return 0
 }
 
 has_answer() {
@@ -167,45 +202,47 @@ has_answer() {
 }
 
 public_ip() {
-  local fam=$1 chars ip="" org="Not available"
-  if [ "$fam" = 4 ]; then chars='0-9.'; else chars='a-fA-F0-9:'; fi
-  ip=$(curl -s -m 2 "https://myipv${fam}.addr.tools/plain" 2>/dev/null | tr -dc "$chars")
-  if { [ "$fam" = 4 ] && [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; } ||
-     { [ "$fam" = 6 ] && [[ "$ip" == *:* ]]; }; then
-    org=$(curl -s -m 2 "https://ipinfo.io/${ip}/org" 2>/dev/null | sed -E 's/^AS[0-9]+ *//' | tr -dc '[:print:]')
+  local fam=$1 re ip org="Not available"
+  local get=(curl -fsS --proto '=https' --max-filesize 1024 -m 2)
+  re='^[0-9]{1,3}(\.[0-9]{1,3}){3}$'
+  [ "$fam" = 6 ] && re='^[0-9a-fA-F]{0,4}(:[0-9a-fA-F]{0,4}){2,7}$'
+  ip=$("${get[@]}" "https://myipv${fam}.addr.tools/plain" 2>/dev/null </dev/null | tr -d '[:space:]')
+  if [[ $ip =~ $re ]]; then
+    org=$("${get[@]}" "https://ipinfo.io/${ip}/org" 2>/dev/null </dev/null | sed -E 's/^AS[0-9]+ *//' | tr -dc '[:print:]')
+    org=${org:0:60}
     [ -z "$org" ] && org="Not available"
   else
-    ip="Not available"
+    echo "Not available"; return 0
   fi
   echo "$ip ($org)"
 }
 
 ecs_check() {
-  local idx=$1 out ecs="Strict"
+  local idx=$1 out ecs="n/a"
   out=$(run_query "${provider_ips[$idx]}" o-o.myaddr.l.google.com TXT)
-  if [ -z "$(rcode_of "$out")" ]; then
-    ecs="n/a"
-  elif grep -qi 'edns0-client-subnet' <<<"$out"; then
+  if grep -qi 'edns0-client-subnet' <<<"$out"; then
     ecs="Sent"
+  elif rcode_of "$out" && [ "$RCODE" = NOERROR ] && has_answer "$out"; then
+    ecs="Strict"
   fi
   echo "$ecs" > "$TMP_DIR/ecs.$idx"
 }
 
 dnssec_audit() {
-  local idx=$1 ip fails="" t tname prefix alg a aname dom out st ans msg
+  local idx=$1 ip fails="" t tname opt alg a aname dom out st ans msg
   ip=${provider_ips[$idx]}
   for t in "${DNSSEC_TESTS[@]}"; do
-    tname=${t%%|*}; prefix=${t#*|}
+    tname=${t%%|*}; opt=${t#*|}
     for alg in "${DNSSEC_ALGOS[@]}"; do
       a=${alg%%:*}; aname=${alg#*:}
-      dom="${prefix}${RUNID}.test-alg${a}.dnscheck.tools"
+      dom="${RUNID}${opt:+-$opt}.test-alg${a}.dnscheck.tools"
       out=$(run_query "$ip" "$dom" TXT)
-      st=$(rcode_of "$out")
+      rcode_of "$out"; st=$RCODE
       ans=0; has_answer "$out" && ans=1
       msg=""
       if [ -z "$st" ]; then
         msg="? no response"
-      elif [ -z "$prefix" ]; then
+      elif [ -z "$opt" ]; then
         { [ "$st" = NOERROR ] && [ "$ans" = 1 ]; } || msg="- valid zone did not resolve ($st)"
       else
         case $st in
@@ -265,6 +302,9 @@ detect_tools() {
   for c in timeout gtimeout; do
     command -v "$c" >/dev/null 2>&1 && { TIMEOUT_CMD=$c; break; }
   done
+  if [ "$dig_cmd" = drill ] && [ -z "$TIMEOUT_CMD" ]; then
+    echo "note: drill has no timeout option and 'timeout' (coreutils) was not found; --timeout is ignored." >&2
+  fi
   if [ "$DO_IP" = 1 ] && ! command -v curl >/dev/null 2>&1; then
     echo "note: curl not found, skipping the public IP lookup." >&2
     DO_IP=0
@@ -274,7 +314,7 @@ detect_tools() {
 load_lists() {
   local d name v4 v6 lbl list=$PROVIDERS
 
-  if ! has_ipv6; then
+  if [ "$mode" != ipv4 ] && ! has_ipv6; then
     if [ "$mode" = ipv6 ]; then
       echo "error: IPv6 support not found. Unable to do the ipv6 test." >&2
       exit $EXIT_FAIL
@@ -306,7 +346,7 @@ load_lists() {
 }
 
 measure() {
-  local pass di pi k d output rc ttime rcode n=0
+  local pass di pi k d output rc ttime n=0 re_qt='Query time: ([0-9]+)'
   local total=$((REPEAT_COUNT * totaldomains * totalproviders))
   sum_time=(); count_success=(); count_timeout=()
 
@@ -323,13 +363,13 @@ measure() {
 
         output=$(run_query "${provider_ips[$pi]}" "$d" A)
         rc=$?
-        ttime=$(printf '%s\n' "$output" | awk '/Query time:/ {print $4; exit}')
-        case "$ttime" in ''|*[!0-9]*) ttime="" ;; esac
-        rcode=$(rcode_of "$output")
+        ttime=""
+        [[ $output =~ $re_qt ]] && ttime=${BASH_REMATCH[1]}
+        rcode_of "$output"
 
         if is_timeout "$rc" "$output"; then
           count_timeout[$k]=$(( ${count_timeout[$k]:-0} + 1 ))
-        elif [ -n "$ttime" ] && [ "$rcode" = "NOERROR" ]; then
+        elif [ -n "$ttime" ] && [ "$RCODE" = NOERROR ]; then
           sum_time[$k]=$(( ${sum_time[$k]:-0} + ttime ))
           count_success[$k]=$(( ${count_success[$k]:-0} + 1 ))
         fi
@@ -353,7 +393,7 @@ run_audits() {
 
 aggregate() {
   local pi di k n sum dsucc v timedout
-  cell_val=(); avg=(); ecs_val=(); best_idx=-1
+  cell_val=(); avg=(); failed=(); ecs_val=(); best_idx=-1
 
   for (( pi=0; pi<totalproviders; pi++ )); do
     n=0; sum=0; timedout=0
@@ -371,9 +411,13 @@ aggregate() {
       cell_val[$k]=$v
     done
 
+    failed[$pi]=$((totaldomains - n))
     if [ "$n" -gt 0 ]; then
       avg[$pi]=$(( (sum + n / 2) / n ))
-      if [ "$best_idx" -lt 0 ] || [ "${avg[$pi]}" -lt "${avg[$best_idx]}" ]; then best_idx=$pi; fi
+      if [ "$best_idx" -lt 0 ] || [ "${failed[$pi]}" -lt "${failed[$best_idx]}" ] ||
+         { [ "${failed[$pi]}" -eq "${failed[$best_idx]}" ] && [ "${avg[$pi]}" -lt "${avg[$best_idx]}" ]; }; then
+        best_idx=$pi
+      fi
     elif [ "$timedout" = 1 ]; then
       avg[$pi]=timeout
     else
@@ -385,13 +429,20 @@ aggregate() {
   done
 }
 
+# Providers with fewer failed domains always come first, then by average latency.
 sorted_order() {
-  local pi key flags="-k1,1n"
-  [ "$sort_mode" = slowest ] && flags="-k1,1nr"
+  local pi key flags="-k2,2n"
+  [ "$sort_mode" = slowest ] && flags="-k2,2nr"
   for (( pi=0; pi<totalproviders; pi++ )); do
     case ${avg[$pi]} in ''|*[!0-9]*) key=99999999 ;; *) key=${avg[$pi]} ;; esac
-    echo "$key $pi"
-  done | sort $flags -k2,2n | cut -d' ' -f2
+    echo "${failed[$pi]} $key $pi"
+  done | sort -k1,1n $flags -k3,3n | cut -d' ' -f3
+}
+
+# Rating of a provider: the latency rating, or "Unreliable" if a domain failed.
+rate_provider() {
+  rate "${avg[$1]}"
+  if [ "${failed[$1]}" -gt 0 ] && [ "$RATING" != "-" ]; then RATING="Unreliable"; VC=$C_RED; fi
 }
 
 print_table() {
@@ -422,8 +473,8 @@ print_table() {
     cell "${domain_labels[$di]}" "$C_BOLD" $((colw[di] + 2))
   done
   cell Average "$C_BOLD" $avgw
-  cell Rating "$C_BOLD" 11
-  cell Privacy "$C_BOLD" 9
+  cell Rating "$C_BOLD" 12
+  [ "$DO_AUDIT" = 1 ] && cell Privacy "$C_BOLD" 9
   echo
 
   for pi in $(sorted_order); do
@@ -435,11 +486,13 @@ print_table() {
       fmt "${cell_val[$k]}" ms; rate "${cell_val[$k]}"
       cell "$FMT" "$VC" $((colw[di] + 2))
     done
-    fmt "${avg[$pi]}" ms; rate "${avg[$pi]}"
+    fmt "${avg[$pi]}" ms; rate_provider "$pi"
     cell "$FMT" "$VC" $avgw
-    cell "$RATING" "$VC" 11
-    case ${ecs_val[$pi]} in Strict) color=$C_GREEN ;; Sent) color=$C_YELLOW ;; *) color="" ;; esac
-    cell "${ecs_val[$pi]}" "$color" 9
+    cell "$RATING" "$VC" 12
+    if [ "$DO_AUDIT" = 1 ]; then
+      case ${ecs_val[$pi]} in Strict) color=$C_GREEN ;; Sent) color=$C_YELLOW ;; *) color="" ;; esac
+      cell "${ecs_val[$pi]}" "$color" 9
+    fi
     echo
   done
 }
@@ -448,6 +501,7 @@ print_audit() {
   local pi found=0
   [ "$DO_AUDIT" = 1 ] || return 0
   for (( pi=0; pi<totalproviders; pi++ )); do
+    [ -f "$TMP_DIR/dnssec.$pi" ] || echo "  ? audit did not complete" > "$TMP_DIR/dnssec.$pi"
     [ -s "$TMP_DIR/dnssec.$pi" ] || continue
     if [ $found = 0 ]; then
       printf '\n%s--- DNSSEC Audit Failures ---%s\n' "$C_BOLD" "$C_RESET"
@@ -462,8 +516,11 @@ print_audit() {
 
 print_legend() {
   printf '\n%s--- Info ---%s\n' "$C_BOLD" "$C_RESET"
-  echo "'Strict' = No ECS (EDNS Client Subnet) information is sent."
-  echo "'Sent' = Part of your client subnet is shared via ECS."
+  if [ "$DO_AUDIT" = 1 ]; then
+    echo "'Strict' = No ECS (EDNS Client Subnet) information is sent."
+    echo "'Sent' = Part of your client subnet is shared via ECS."
+  fi
+  echo "'Unreliable' = At least one test domain failed (error/timeout); listed below the others."
   echo
   printf '%s--- DNS Resolution Reference Values ---%s\n' "$C_BOLD" "$C_RESET"
   printf '%-10s %-12s %s\n' "< 20ms"    "Excellent" "Very fast response, often due to a nearby resolver and/or a warm cache."
@@ -485,7 +542,7 @@ print_delimited() {
     for (( di=0; di<totaldomains; di++ )); do
       fmt "${cell_val[$((di * totalproviders + pi))]}"; printf '%s%s' "$sep" "$FMT"
     done
-    fmt "${avg[$pi]}"; rate "${avg[$pi]}"
+    fmt "${avg[$pi]}"; rate_provider "$pi"
     printf '%s%s%s%s%s%s\n' "$sep" "$FMT" "$sep" "$RATING" "$sep" "${ecs_val[$pi]}"
   done
 }
@@ -509,7 +566,7 @@ print_json() {
     done
     printf '},"average":'
     json_val "${avg[$pi]}"
-    rate "${avg[$pi]}"
+    rate_provider "$pi"
     printf ',"rating":"%s","privacy":"%s"}' "$RATING" "${ecs_val[$pi]}"
   done
   printf '\n]\n'
@@ -558,14 +615,15 @@ run_perf() {
   detect_tools
   load_lists
 
-  TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t dnsperf)
+  TMP_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t dnsperf) && [ -d "$TMP_DIR" ] ||
+    { TMP_DIR=""; echo "error: cannot create a temporary directory." >&2; exit $EXIT_FAIL; }
   RUNID=$(printf '%04x%04x' "$RANDOM" "$RANDOM")
-  show_progress=0
   [ -t 2 ] && show_progress=1
 
   measure
   if [ "$DO_AUDIT" = 1 ] || [ "$DO_IP" = 1 ]; then run_audits; fi
   [ "$show_progress" = 1 ] && printf '\r%*s\r' 110 "" >&2
+  show_progress=0
   aggregate
 
   case "$format" in
@@ -591,26 +649,25 @@ CK_TIMEOUT=5
 CK_PING_COUNT=10
 
 install_hint() {
-  local id="" like="" cmd=""
+  local os="" hint=""
   echo "${C_RED}kdig (Knot DNS utilities) is required but not installed.${C_RESET}"
   echo
   if [ "$(uname -s)" = Darwin ]; then
-    id=macos
+    os=macos
   elif [ -r /etc/os-release ]; then
-    id=$(. /etc/os-release && echo "${ID:-}")
-    like=$(. /etc/os-release && echo "${ID_LIKE:-}")
+    os=$(. /etc/os-release && echo "${ID:-} ${ID_LIKE:-}")
   fi
-  case " $id $like " in
-    *" macos "*)                             cmd="brew install knot   (Homebrew: https://brew.sh)" ;;
-    *debian*|*ubuntu*|*raspbian*)            cmd="sudo apt install knot-dnsutils" ;;
-    *fedora*|*rhel*|*centos*|*rocky*|*alma*) cmd="sudo dnf install knot-utils   (RHEL/Rocky/Alma: enable EPEL first)" ;;
-    *arch*|*manjaro*)                        cmd="sudo pacman -S knot" ;;
-    *suse*)                                  cmd="sudo zypper install knot" ;;
-    *alpine*)                                cmd="sudo apk add knot-utils" ;;
+  case " $os " in
+    *" macos "*)                             hint="brew install knot   (Homebrew: https://brew.sh)" ;;
+    *debian*|*ubuntu*|*raspbian*)            hint="sudo apt install knot-dnsutils" ;;
+    *fedora*|*rhel*|*centos*|*rocky*|*alma*) hint="sudo dnf install knot-utils   (RHEL/Rocky/Alma: enable EPEL first)" ;;
+    *arch*|*manjaro*)                        hint="sudo pacman -S knot" ;;
+    *suse*)                                  hint="sudo zypper install knot" ;;
+    *alpine*)                                hint="sudo apk add knot-utils" ;;
   esac
-  if [ -n "$cmd" ]; then
+  if [ -n "$hint" ]; then
     echo "Install it with:"
-    echo "  ${C_BOLD}$cmd${C_RESET}"
+    echo "  ${C_BOLD}$hint${C_RESET}"
   else
     echo "Install the Knot DNS utilities with your package manager, e.g.:"
     echo "  Debian/Ubuntu:  sudo apt install knot-dnsutils"
@@ -642,10 +699,14 @@ kq() {
   return 0
 }
 
-kstatus()      { grep -m1 -oE 'status: [A-Z]+' <<<"$1" || echo 'no response'; }
+kstatus() {
+  local re='status: ([A-Z]+)'
+  if [[ $1 =~ $re ]]; then echo "${BASH_REMATCH[1]}"; else echo 'no response'; fi
+}
 kfirst_a()     { awk '/ANSWER SECTION/{f=1;next} f&&NF==0{exit} f&&$4=="A"{print $5;exit}' <<<"$1"; }
 kede()         { grep -m1 -oE 'EDE: [0-9]+ \([^)]*\)' <<<"$1"; }
-kunsupported() { grep -qiE 'invalid parameter|not (compiled|supported|available)|unsupported|kdig crashed' <<<"$1"; }
+# Only kdig's own "feature missing" messages, not OS errors like "Address family not supported".
+kunsupported() { grep -qiE 'invalid (parameter|option)|not compiled|kdig crashed|(quic|https|http/2|doh|doq).*(not (supported|available)|unsupported)' <<<"$1"; }
 
 kmark() {
   case $1 in
@@ -659,9 +720,9 @@ ktrace() {
   [ "$CK_VERBOSE" = 1 ] || return 0
   local s a e
   s=$(kstatus "$2"); a=$(kfirst_a "$2"); e=$(kede "$2")
-  [ -z "$a" ] && a=$(awk 'NF' <<<"$2" | grep -E '^[0-9.]+$' | head -1)
-  grep -q 'status:' <<<"$2" || s=""
-  printf '        %-42s %s%s%s\n' "$1" "${s#status: }" "${a:+ $a}" "${e:+ [$e]}"
+  [ -z "$a" ] && a=$(grep -m1 -E '^[0-9.]+$' <<<"$2")
+  [ "$s" = "no response" ] && s=""
+  printf '        %-42s %s%s%s\n' "$1" "$s" "${a:+ $a}" "${e:+ [$e]}"
 }
 
 ping_avg() {
@@ -674,67 +735,75 @@ ping_avg() {
   fi
   out=$("${c[@]}" -c "$CK_PING_COUNT" -i 0.2 "$ip" 2>&1 </dev/null)
 
-  grep -q 'transmitted' <<<"$out" || out=$("${c[@]}" -c "$CK_PING_COUNT" "$ip" 2>&1 </dev/null)
-  avg=$(sed -nE 's#.*min/avg/max[^=]*= *[0-9.]+/([0-9.]+)/.*#\1#p' <<<"$out" | head -1)
-  [ -n "$avg" ] && awk -v x="$avg" 'BEGIN{printf "%d", int(x+0.5)}'
+  [[ $out == *transmitted* ]] || out=$("${c[@]}" -c "$CK_PING_COUNT" "$ip" 2>&1 </dev/null)
+  local re='min/avg/max[^=]*= *[0-9.]+/([0-9.]+)/'
+  [[ $out =~ $re ]] && avg=${BASH_REMATCH[1]}
+  [ -n "${avg:-}" ] && awk -v x="$avg" 'BEGIN{printf "%d", int(x+0.5)}'
   return 0
 }
 
 check_proto() {
   local proto=$1 ip=$2 fqdn=$3 name=$4
   local out first sess d i reason details="" rok=1 dok=1 bok=1 verdict
-  local bogus_servfail=0 bogus_open=0
+  local bogus_servfail=0 bogus_open=0 bogus_noresp=0 st a
 
   first=$(kq "$proto" "$ip" "$fqdn" "${CK_RESOLVE_DOMAINS[0]}")
   if kunsupported "$first"; then
     printf '  %-5s %sSKIP%s  not supported by this kdig build\n' "$proto" "$C_YELLOW" "$C_RESET"
-    grep -q 'kdig crashed' <<<"$first" && printf '        kdig crashed, update kdig (see --help)\n'
+    [[ $first == *"kdig crashed"* ]] && printf '        kdig crashed, update kdig (see --help)\n'
     CK_SKIP=$((CK_SKIP + 1)); return
   fi
-  if ! grep -q 'status:' <<<"$first"; then
+  if [[ $first != *status:* ]]; then
     printf '  %-5s %sFAIL%s  no response (connection failed, timeout or certificate error)\n' "$proto" "$C_RED" "$C_RESET"
-    reason=$(grep -m1 -iE 'warning|error|fail' <<<"$first")
-    [ -z "$reason" ] && reason=$(awk 'NF' <<<"$first" | tail -1)
+    reason=$(grep -m1 -iE 'warning|error|fail' <<<"$first" | tr -cd '[:print:]')
+    [ -z "$reason" ] && reason=$(awk 'NF' <<<"$first" | tail -1 | tr -cd '[:print:]')
     [ -n "$reason" ] && printf '        kdig: %s\n' "$reason"
     [ "$proto" = DoQ ] && printf '        (DoQ uses UDP port 853, which some networks block)\n'
     CK_FAIL=$((CK_FAIL + 1)); return
   fi
-  sess=$(grep -m1 -oE ';; (TLS|HTTP|QUIC) session \([^)]*\)' <<<"$first" | sed -E 's/.*\(([^)]*)\)/\1/')
+  local re_sess=';; (TLS|HTTP|QUIC) session \(([^)]*)\)'
+  sess=""; [[ $first =~ $re_sess ]] && sess=${BASH_REMATCH[2]}
 
   for i in "${!CK_RESOLVE_DOMAINS[@]}"; do
     d=${CK_RESOLVE_DOMAINS[$i]}
     if [ "$i" = 0 ]; then out=$first; else out=$(kq "$proto" "$ip" "$fqdn" "$d"); fi
     ktrace "resolve $d" "$out"
-    if ! grep -q 'status: NOERROR' <<<"$out" || [ -z "$(kfirst_a "$out")" ]; then
-      rok=0; details+="        resolve $d: $(kstatus "$out")"$'\n'
+    if [[ $out != *"status: NOERROR"* ]] || [ -z "$(kfirst_a "$out")" ]; then
+      rok=0; details+="        resolve $d: status $(kstatus "$out")"$'\n'
     fi
   done
 
   out=$(kq "$proto" "$ip" "$fqdn" "$CK_DNSSEC_OK")
   ktrace "dnssec valid $CK_DNSSEC_OK" "$out"
-  if ! grep -q 'status: NOERROR' <<<"$out"; then
+  if [[ $out != *"status: NOERROR"* ]]; then
     dok=0; details+="        dnssec $CK_DNSSEC_OK (valid): $(kstatus "$out"), expected NOERROR"$'\n'
   fi
   for d in "${CK_DNSSEC_BOGUS[@]}"; do
     out=$(kq "$proto" "$ip" "$fqdn" "$d")
     ktrace "dnssec bogus $d" "$out"
-    case $(kstatus "$out") in
-      "status: SERVFAIL") bogus_servfail=$((bogus_servfail + 1)) ;;
-      "status: NOERROR")  bogus_open=$((bogus_open + 1))
-                          details+="        dnssec $d (bogus): NOERROR, signature not validated"$'\n' ;;
-      *)                  details+="        dnssec $d (bogus): $(kstatus "$out" | sed 's/status: //'), test domain may no longer exist"$'\n' ;;
+    st=$(kstatus "$out")
+    case $st in
+      SERVFAIL)      bogus_servfail=$((bogus_servfail + 1)) ;;
+      NOERROR)       bogus_open=$((bogus_open + 1))
+                     details+="        dnssec $d (bogus): NOERROR, signature not validated"$'\n' ;;
+      "no response") bogus_noresp=$((bogus_noresp + 1))
+                     details+="        dnssec $d (bogus): no response, validation not tested"$'\n' ;;
+      *)             details+="        dnssec $d (bogus): $st, test domain may no longer exist"$'\n' ;;
     esac
   done
-  if [ $bogus_open -gt 0 ]; then dok=0
+  if [ $bogus_open -gt 0 ] || [ $bogus_noresp -gt 0 ]; then dok=0
   elif [ $dok = 1 ] && [ $bogus_servfail -eq 0 ]; then dok=2
   fi
 
-  out=$(kq "$proto" "$ip" "$fqdn" "$CK_BLOCK_DOMAIN" +short)
+  out=$(kq "$proto" "$ip" "$fqdn" "$CK_BLOCK_DOMAIN")
   ktrace "block $CK_BLOCK_DOMAIN" "$out"
-  if [ "$name" = ctif ]; then
-    [[ "$out" == *0.0.0.0* ]] && { bok=0; details+="        block $CK_BLOCK_DOMAIN: blocked, but ctif is threat-only"$'\n'; }
-  else
-    [[ "$out" != *0.0.0.0* ]] && { bok=0; details+="        block $CK_BLOCK_DOMAIN: not blocked"$'\n'; }
+  st=$(kstatus "$out"); a=$(kfirst_a "$out")
+  if [ "$st" != NOERROR ] || [ -z "$a" ]; then
+    bok=0; details+="        block $CK_BLOCK_DOMAIN: $st, no A record to check"$'\n'
+  elif [ "$name" = ctif ] && [ "$a" = 0.0.0.0 ]; then
+    bok=0; details+="        block $CK_BLOCK_DOMAIN: blocked, but ctif is threat-only"$'\n'
+  elif [ "$name" != ctif ] && [ "$a" != 0.0.0.0 ]; then
+    bok=0; details+="        block $CK_BLOCK_DOMAIN: not blocked ($a)"$'\n'
   fi
 
   if [ $rok = 0 ] || [ $dok = 0 ] || [ $bok = 0 ]; then
@@ -763,8 +832,7 @@ run_check() {
       -v|--verbose) CK_VERBOSE=1 ;;
       -h|--help)    usage; exit $EXIT_OK ;;
       -V|--version) version; exit $EXIT_OK ;;
-      root|wurzn|juuri|ctif) select="$select $arg" ;;
-      root.hagezi.org|wurzn.hagezi.org|juuri.hagezi.org|ctif.hagezi.org) select="$select ${arg%%.*}" ;;
+      root|wurzn|ctif|root.hagezi.org|wurzn.hagezi.org|ctif.hagezi.org) select+=" ${arg%%.*}" ;;
       *) die_usage "unknown argument: $arg" ;;
     esac
   done
@@ -780,7 +848,7 @@ run_check() {
     families=4
   fi
 
-  echo "${C_BOLD}HaGeZi DNS check $VERSION${C_RESET}  ($(kdig -V 2>&1 | head -1))"
+  echo "${C_BOLD}HaGeZi DNS check $VERSION${C_RESET}  ($(kdig -V 2>&1 </dev/null | head -1))"
   echo
 
   while read -r name v4 v6 lbl <&3; do
@@ -809,6 +877,10 @@ run_check() {
   fi
 
   echo "${C_BOLD}Result:${C_RESET} ${C_GREEN}$CK_PASS passed${C_RESET}, ${C_RED}$CK_FAIL failed${C_RESET}, ${C_YELLOW}$CK_WARN warning(s)${C_RESET}, ${C_YELLOW}$CK_SKIP skipped${C_RESET}"
+  if [ $((CK_PASS + CK_WARN + CK_FAIL)) -eq 0 ]; then
+    echo "${C_RED}No test could be run (all protocols skipped).${C_RESET}" >&2
+    exit $EXIT_FAIL
+  fi
   if [ $CK_FAIL -gt 0 ]; then
     echo "A VPN or a router intercepting DNS can cause failures. Need help? support@hagezi.org"
     exit $EXIT_FAIL
@@ -817,7 +889,6 @@ run_check() {
 }
 
 case "${1:-}" in
-  check)        shift; run_check "$@" ;;
-  -V|--version) version; exit $EXIT_OK ;;
-  *)            run_perf "$@" ;;
+  check) shift; run_check "$@" ;;
+  *)     run_perf "$@" ;;
 esac
