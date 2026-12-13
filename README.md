@@ -16,25 +16,39 @@ Runs on macOS and Linux.
 ## Quick start
 
 ```sh
-curl -s https://raw.githubusercontent.com/dazzah87/dnstest/main/dnsperftest.sh | bash
+curl -fsSL https://raw.githubusercontent.com/dazzah87/dnstest/main/dnsperftest.sh | bash
 ```
 
 Pass options after `bash -s --`:
 
 ```sh
-curl -s https://raw.githubusercontent.com/dazzah87/dnstest/main/dnsperftest.sh | bash -s -- all --repeat 3
+curl -fsSL https://raw.githubusercontent.com/dazzah87/dnstest/main/dnsperftest.sh | bash -s -- all --repeat 3
 ```
 
-Or download it and run it locally:
+Piping a script into `bash` runs whatever is on `main` at that moment. The safer way is to
+download a released version, read it, then run it:
 
 ```sh
-curl -sO https://raw.githubusercontent.com/dazzah87/dnstest/main/dnsperftest.sh
+curl -fsSLO https://raw.githubusercontent.com/dazzah87/dnstest/v2.3.0/dnsperftest.sh
+less dnsperftest.sh
 chmod +x dnsperftest.sh
 ./dnsperftest.sh
 ```
 
-To run a fixed version instead of the latest commit, replace `main` in the URL with a release tag,
-for example `v2.2.0`.
+Replace `v2.3.0` with the release you want (see [Releases](https://github.com/dazzah87/dnstest/releases)).
+
+## Privacy
+
+By default the benchmark contacts these third parties:
+
+| What | Who learns it | Turn off |
+|------|---------------|----------|
+| Your public IPv4/IPv6 address | addr.tools and ipinfo.io | `--no-ip` |
+| A TXT query for `o-o.myaddr.l.google.com` via every tested resolver (ECS check) | the resolvers and Google | `--no-audit` |
+| Queries for random names under `dnscheck.tools` via every tested resolver (DNSSEC audit) | the resolvers and dnscheck.tools | `--no-audit` |
+
+Every tested resolver, including your current one, also sees the test domain queries.
+`--quick` skips everything except those latency queries.
 
 ## Requirements
 

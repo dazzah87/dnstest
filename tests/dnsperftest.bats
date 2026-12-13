@@ -25,7 +25,7 @@ row() { printf '%s\n' "$output" | awk -v n="$1" '/^Provider/ {h=NR} h && NR==h+n
   [[ $output == *"--no-system"* ]]
   perf --version
   [ "$status" -eq 0 ]
-  [[ $output == *"2.3.0"* ]]
+  [[ $output == *"2.3.1"* ]]
 }
 
 @test "invalid arguments exit 2" {
@@ -89,7 +89,7 @@ row() { printf '%s\n' "$output" | awk -v n="$1" '/^Provider/ {h=NR} h && NR==h+n
   run python3 - "$BATS_TEST_TMPDIR/out.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
-assert d["version"] == "2.3.0" and d["statistic"] == "median" and d["repeat"] == 1
+assert d["version"] == "2.3.1" and d["statistic"] == "median" and d["repeat"] == 1
 r = {x["provider"]: x for x in d["results"]}
 assert r["Cloudflare"]["failed"] == 0 and r["Cloudflare"]["dnssec"] == "pass"
 assert r["Google"]["failed"] == 9 and r["Google"]["rating"] == "Unreliable"
@@ -141,4 +141,12 @@ PY
   STUB_KDIG_UNSUPPORTED=1 run "$SH" "$SCRIPT" check -4 root
   [ "$status" -eq 1 ]
   [[ $output == *"No test could be run"* ]]
+}
+
+@test "malformed resolv.conf entries are ignored" {
+  touch "$BATS_TEST_TMPDIR/a:b:c"
+  cd "$BATS_TEST_TMPDIR"
+  DNSPERF_RESOLV_CONF="$ROOT/tests/fixtures/resolv-malformed.conf" perf --quick all csv
+  [[ $output != *System* ]]
+  [[ $output != *pwned* ]]
 }

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Test stub for ip: pretend an IPv6 route exists.
+exit 0

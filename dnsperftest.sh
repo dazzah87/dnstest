@@ -31,7 +31,7 @@ done
 unset _d
 export PATH
 
-VERSION="2.3.0"
+VERSION="2.3.1"
 SCRIPT_NAME=${0##*/}
 # When piped into bash (curl ... | bash), $0 is the shell, not the script.
 case $SCRIPT_NAME in bash|sh|-bash) SCRIPT_NAME="dnsperftest.sh" ;; esac
@@ -136,6 +136,10 @@ Check mode:
     -v, --verbose  show the result of every single query
   Requires kdig (Knot DNS utilities). DoH and DoQ need a recent kdig built with
   HTTP/2 and QUIC support; otherwise those tests are skipped.
+
+Privacy: by default your public IP is sent to addr.tools and ipinfo.io (--no-ip),
+and every tested resolver is asked for o-o.myaddr.l.google.com (ECS check) and
+random names under dnscheck.tools (DNSSEC audit) (--no-audit; --quick skips all).
 
 Requires: bash, dig or drill (benchmark), kdig (check); curl is optional.
 Set NO_COLOR=1 to disable colored output.
@@ -326,7 +330,7 @@ system_nameservers() {
   ns=$(awk '$1 == "nameserver" {print $2}' "$conf")
   # systemd-resolved stub: ask resolvectl for the real upstream servers.
   if [ "$ns" = 127.0.0.53 ] && [ -z "${DNSPERF_RESOLV_CONF:-}" ] && command -v resolvectl >/dev/null 2>&1; then
-    resolvectl dns 2>/dev/null </dev/null | tr ' ' '\n' | grep -E '^([0-9]+\.){3}[0-9]+$|:.*:'
+    resolvectl dns 2>/dev/null </dev/null | tr ' ' '\n' | grep -E '^([0-9]+\.){3}[0-9]+$|^[0-9A-Fa-f:]+$'
   fi
   printf '%s\n' "$ns"
 }
@@ -334,16 +338,16 @@ system_nameservers() {
 # Adds "System" (and "System-v6") for the resolver in use, unless it is already listed.
 system_line() {
   local ns v4="-" v6="-"
-  for ns in $(system_nameservers); do
+  while read -r ns; do
     ns=${ns%%%*}   # drop an IPv6 zone index such as %en0
     case $PROVIDERS$HAGEZI_SERVERS in *[[:space:]]"$ns"[[:space:]]*) continue ;; esac
     if [[ $ns =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
       [ "$v4" = - ] && v4=$ns
-    elif [[ $ns == *:*:* ]]; then
+    elif [[ $ns =~ ^[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{0,4}){2,7}$ ]]; then
       case $ns in fe80:*|FE80:*) continue ;; esac
       [ "$v6" = - ] && v6=$ns
     fi
-  done
+  done <<< "$(system_nameservers)"
   [ "$v4$v6" = "--" ] || echo "System $v4 $v6"
 }
 
@@ -815,7 +819,7 @@ kmark() {
 ktrace() {
   [ "$CK_VERBOSE" = 1 ] || return 0
   local s a e
-  s=$(kstatus "$2"); a=$(kfirst_a "$2"); e=$(kede "$2")
+  s=$(kstatus "$2"); a=$(kfirst_a "$2"); e=$(kede "$2" | tr -cd '[:print:]')
   [ -z "$a" ] && a=$(grep -m1 -E '^[0-9.]+$' <<<"$2")
   [ "$s" = "no response" ] && s=""
   printf '        %-42s %s%s%s\n' "$1" "$s" "${a:+ $a}" "${e:+ [$e]}"
