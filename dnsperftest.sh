@@ -3,8 +3,8 @@
 #
 # dnsperftest.sh - DNS resolver benchmark and HaGeZi DNS check
 #
-# Contains code from dnsperftest.sh and hagezi-dns-check.sh by HaGeZi
-# (https://github.com/hagezi/dns-servers), which are based on dnsperftest
+# Based on dnsperftest by HaGeZi: dnsperftest.sh and hagezi-dns-check.sh
+# (https://github.com/hagezi/dns-servers#test-scripts), which are based on dnsperftest
 # by CleanBrowsing (https://github.com/cleanbrowsing/dnsperftest).
 # Copyright (C) 2018 - 2022 CleanBrowsing Inc.
 # Copyright (C) 2026 HaGeZi
