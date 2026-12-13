@@ -9,6 +9,8 @@ sends your client subnet (ECS) to authoritative servers and audits its DNSSEC va
 A second mode, `check`, tests the [HaGeZi DNS](https://github.com/hagezi/dns-servers) servers
 over Do53, DoT, DoH and DoQ.
 
+Based on dnsperftest by HaGeZi (see [hagezi/dns-servers – Test scripts](https://github.com/hagezi/dns-servers#test-scripts)).
+
 Runs on macOS and Linux.
 
 ## Quick start
@@ -105,6 +107,7 @@ Set `NO_COLOR=1` to disable colored output.
 
 ## Credits and license
 
-Based on [dnsperftest](https://github.com/cleanbrowsing/dnsperftest) by CleanBrowsing and on
-`dnsperftest.sh` and `hagezi-dns-check.sh` from [hagezi/dns-servers](https://github.com/hagezi/dns-servers).
+Based on dnsperftest by HaGeZi: `dnsperftest.sh` and `hagezi-dns-check.sh` from
+[hagezi/dns-servers](https://github.com/hagezi/dns-servers#test-scripts), which build on
+[dnsperftest](https://github.com/cleanbrowsing/dnsperftest) by CleanBrowsing.
 Licensed under the [GNU General Public License v3.0](LICENSE).
