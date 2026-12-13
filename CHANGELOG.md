@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.3.0 - 2026-12-13
+
+### Added
+- The resolver your system currently uses is tested as "System" (macOS: `scutil --dns`,
+  Linux: `/etc/resolv.conf`, or `resolvectl` behind systemd-resolved). `--no-system` turns it off.
+- Summary below the table: the fastest reliable resolver and, for comparison, your current one.
+- Test suite (bats) with stub `dig`, `kdig`, `curl` and `ping`; runs in CI on Linux and macOS
+  (Bash 3.2).
+
+### Changed
+- Domain values are the median of the successful queries instead of the mean, so outliers
+  with `--repeat` no longer distort them.
+- **JSON output is now an object** with `version`, `timestamp`, `mode`, `repeat`, `timeout`,
+  `statistic` and a `results` list. Each result also has `failed` (domains without an answer)
+  and `dnssec` (`pass`, `fail`, `inconclusive`, `n/a`). Scripts that read the old top-level
+  array need to read `.results` instead.
+
 ## 2.2.0 - 2026-12-13
 
 ### Fixed

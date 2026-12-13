@@ -62,6 +62,7 @@ for example `v2.2.0`.
 | `--quick` | latency only: skip the DNSSEC audit, ECS check and IP lookup |
 | `--no-audit` | skip the DNSSEC audit and ECS check |
 | `--no-ip` | skip the public IP lookup (it contacts addr.tools and ipinfo.io) |
+| `--no-system` | do not add the resolver your system currently uses |
 
 Example output (shortened, illustrative values):
 
@@ -69,10 +70,19 @@ Example output (shortened, illustrative values):
 Provider      IP              amazon   apple    ...  Average  Rating      Privacy
 Cloudflare    1.1.1.1         12.00ms  11.00ms  ...  11.80ms  Excellent   Strict
 HaGeZi-Root   188.34.161.210  18.00ms  19.00ms  ...  18.40ms  Excellent   Strict
+System        192.168.1.1     25.00ms  24.00ms  ...  25.10ms  Very good   Strict
 Google        8.8.8.8         24.00ms  error    ...  23.10ms  Unreliable  Sent
+
+Fastest reliable resolver: Cloudflare (1.1.1.1): 11.80ms, Excellent, validates DNSSEC, no ECS
+Your current resolver:     System (192.168.1.1): 25.10ms, Very good, validates DNSSEC, no ECS
 ```
 
-- **Average** is the mean over the domains that resolved.
+- **System** is the resolver your computer uses right now (from `scutil --dns` on macOS,
+  `/etc/resolv.conf` or `resolvectl` on Linux), so you can see whether switching is worth it.
+  It is skipped if it is already in the list; `--no-system` leaves it out.
+- Each domain column shows the **median** of its successful queries, which matters with
+  `--repeat`: a single slow outlier no longer distorts the value.
+- **Average** is the mean of those values over the domains that resolved.
 - **Rating** follows the reference values printed below the table (Excellent < 20 ms,
   Very good 20–50 ms, OK 50–100 ms, Average 100–120 ms, Slow 120–200 ms, Very slow > 200 ms).
   A resolver where at least one domain failed (`error` or `timeout`) is rated **Unreliable**
@@ -82,6 +92,28 @@ Google        8.8.8.8         24.00ms  error    ...  23.10ms  Unreliable  Sent
 - The **DNSSEC audit** queries signed test zones from [dnscheck.tools](https://dnscheck.tools)
   (ECDSA P-256, ECDSA P-384, Ed25519) with valid, invalid, expired and missing signatures.
   A validating resolver must resolve the valid zone and reject the others.
+
+### JSON output
+
+`json` prints one object with the run's metadata and a list of results:
+
+```json
+{
+  "version": "2.3.0",
+  "timestamp": "2026-12-13T18:30:00Z",
+  "mode": "ipv4",
+  "repeat": 1,
+  "timeout": 2,
+  "statistic": "median",
+  "results": [
+    {"provider":"Cloudflare","ip":"1.1.1.1","results":{"amazon.de":12.0,"...":11.0},
+     "average":11.8,"failed":0,"rating":"Excellent","privacy":"Strict","dnssec":"pass"}
+  ]
+}
+```
+
+`failed` is the number of domains without any successful answer. `dnssec` is `pass`, `fail`,
+`inconclusive` or `n/a` (audit skipped).
 
 ## HaGeZi DNS check
 
@@ -93,6 +125,18 @@ Tests each HaGeZi server over Do53, DoT, DoH and DoQ: name resolution, DNSSEC va
 blocking (ctif is threat-only and must not block the ad test domain) and ping latency.
 `-4` / `-6` limit the test to one address family, `-v` prints every single query.
 DoH and DoQ need a recent `kdig` built with HTTP/2 and QUIC support; otherwise they show `SKIP`.
+
+## Tests
+
+The tests run the script against stub versions of `dig`, `kdig`, `curl` and `ping`
+in `tests/stubs`, so they need no network. Install [bats](https://github.com/bats-core/bats-core)
+and run:
+
+```sh
+bats tests
+```
+
+CI runs ShellCheck and the tests on Linux and on macOS with the system Bash 3.2.
 
 ## Exit codes
 

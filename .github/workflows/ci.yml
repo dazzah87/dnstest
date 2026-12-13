@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: ShellCheck
-        run: shellcheck --severity=warning dnsperftest.sh
+        run: shellcheck --severity=warning dnsperftest.sh tests/stubs/*
 
   smoke:
     strategy:
@@ -35,3 +35,16 @@ jobs:
           /bin/bash dnsperftest.sh --repeat 0; test $? -eq 2
           /bin/bash dnsperftest.sh bogus; test $? -eq 2
           /bin/bash dnsperftest.sh check bogus; test $? -eq 2
+
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install bats
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then brew install bats-core; else sudo apt-get update && sudo apt-get install -y bats; fi
+      - name: Run tests with /bin/bash (3.2 on macOS)
+        run: bats tests

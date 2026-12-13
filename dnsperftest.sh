@@ -31,7 +31,7 @@ done
 unset _d
 export PATH
 
-VERSION="2.2.0"
+VERSION="2.3.0"
 SCRIPT_NAME=${0##*/}
 # When piped into bash (curl ... | bash), $0 is the shell, not the script.
 case $SCRIPT_NAME in bash|sh|-bash) SCRIPT_NAME="dnsperftest.sh" ;; esac
@@ -61,7 +61,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 mode="ipv4"; format="table"; sort_mode="fastest"
-DO_AUDIT=1; DO_IP=1
+DO_AUDIT=1; DO_IP=1; DO_SYSTEM=1
 TIMEOUT_SEC=2
 REPEAT_COUNT=1
 
@@ -115,6 +115,7 @@ Benchmark options:
   --quick                  latency only: skip DNSSEC audit, ECS check and IP lookup
   --no-audit               skip DNSSEC audit and ECS check
   --no-ip                  skip the public IP lookup (contacts addr.tools and ipinfo.io)
+  --no-system              do not add the resolver your system currently uses
 
 Benchmark examples:
   $SCRIPT_NAME
@@ -122,9 +123,11 @@ Benchmark examples:
   $SCRIPT_NAME ipv4 table --repeat 3 --timeout 1
 
 Benchmark output:
-  One column per test domain, Average (mean of the successful queries), Rating
-  and Privacy (ECS). A provider with a failed domain is rated "Unreliable".
-  Below the table: DNSSEC audit results and reference values.
+  One column per test domain (median of the successful queries with --repeat),
+  Average (mean of those values), Rating and Privacy (ECS). A provider with a
+  failed domain is rated "Unreliable". The resolver your system uses is added
+  as "System". Below the table: a summary, DNSSEC audit results and reference
+  values. JSON output is an object with version, timestamp and a results list.
 
 Check mode:
   Tests every DNS server over Do53, DoT, DoH and DoQ (IPv4 and IPv6):
@@ -311,6 +314,39 @@ detect_tools() {
   fi
 }
 
+# Prints the nameservers the system uses, one per line.
+# DNSPERF_RESOLV_CONF overrides the resolv.conf path (used by the tests).
+system_nameservers() {
+  local conf=${DNSPERF_RESOLV_CONF:-/etc/resolv.conf} ns
+  if [ -z "${DNSPERF_RESOLV_CONF:-}" ] && [ "$(uname -s)" = Darwin ] && command -v scutil >/dev/null 2>&1; then
+    scutil --dns 2>/dev/null </dev/null | awk '/nameserver\[[0-9]+\]/ {print $3}'
+    return 0
+  fi
+  [ -r "$conf" ] || return 0
+  ns=$(awk '$1 == "nameserver" {print $2}' "$conf")
+  # systemd-resolved stub: ask resolvectl for the real upstream servers.
+  if [ "$ns" = 127.0.0.53 ] && [ -z "${DNSPERF_RESOLV_CONF:-}" ] && command -v resolvectl >/dev/null 2>&1; then
+    resolvectl dns 2>/dev/null </dev/null | tr ' ' '\n' | grep -E '^([0-9]+\.){3}[0-9]+$|:.*:'
+  fi
+  printf '%s\n' "$ns"
+}
+
+# Adds "System" (and "System-v6") for the resolver in use, unless it is already listed.
+system_line() {
+  local ns v4="-" v6="-"
+  for ns in $(system_nameservers); do
+    ns=${ns%%%*}   # drop an IPv6 zone index such as %en0
+    case $PROVIDERS$HAGEZI_SERVERS in *[[:space:]]"$ns"[[:space:]]*) continue ;; esac
+    if [[ $ns =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      [ "$v4" = - ] && v4=$ns
+    elif [[ $ns == *:*:* ]]; then
+      case $ns in fe80:*|FE80:*) continue ;; esac
+      [ "$v6" = - ] && v6=$ns
+    fi
+  done
+  [ "$v4$v6" = "--" ] || echo "System $v4 $v6"
+}
+
 load_lists() {
   local d name v4 v6 lbl list=$PROVIDERS
 
@@ -333,12 +369,13 @@ load_lists() {
   while read -r name v4 v6 lbl; do
     [ -n "$name" ] && list+=$'\n'"HaGeZi-$lbl $v4 $v6"
   done <<< "$HAGEZI_SERVERS"
+  [ "$DO_SYSTEM" = 1 ] && list+=$'\n'"$(system_line)"
 
   provider_names=(); provider_ips=()
   while read -r name v4 v6; do
     [ -z "$name" ] && continue
-    if [ "$mode" != ipv6 ]; then provider_names+=("$name");    provider_ips+=("$v4"); fi
-    if [ "$mode" != ipv4 ]; then provider_names+=("$name-v6"); provider_ips+=("$v6"); fi
+    if [ "$mode" != ipv6 ] && [ "$v4" != - ]; then provider_names+=("$name");    provider_ips+=("$v4"); fi
+    if [ "$mode" != ipv4 ] && [ "${v6:--}" != - ]; then provider_names+=("$name-v6"); provider_ips+=("$v6"); fi
   done <<< "$list"
 
   totaldomains=${#domains_arr[@]}
@@ -348,7 +385,7 @@ load_lists() {
 measure() {
   local pass di pi k d output rc ttime n=0 re_qt='Query time: ([0-9]+)'
   local total=$((REPEAT_COUNT * totaldomains * totalproviders))
-  sum_time=(); count_success=(); count_timeout=()
+  samples=(); count_timeout=()
 
   for (( pass=1; pass<=REPEAT_COUNT; pass++ )); do
     for (( di=0; di<totaldomains; di++ )); do
@@ -370,8 +407,7 @@ measure() {
         if is_timeout "$rc" "$output"; then
           count_timeout[$k]=$(( ${count_timeout[$k]:-0} + 1 ))
         elif [ -n "$ttime" ] && [ "$RCODE" = NOERROR ]; then
-          sum_time[$k]=$(( ${sum_time[$k]:-0} + ttime ))
-          count_success[$k]=$(( ${count_success[$k]:-0} + 1 ))
+          samples[$k]="${samples[$k]:-}$ttime "
         fi
       done
     done
@@ -391,17 +427,29 @@ run_audits() {
   wait
 }
 
+# Sets MEDIAN to the median of the given whole-ms values, in hundredths of a ms.
+median() {
+  local -a v=() ; local x i j c
+  for x in "$@"; do
+    i=${#v[@]}
+    while [ "$i" -gt 0 ] && [ "${v[$((i - 1))]}" -gt "$x" ]; do v[$i]=${v[$((i - 1))]}; i=$((i - 1)); done
+    v[$i]=$x
+  done
+  c=${#v[@]}; j=$((c / 2))
+  if [ $((c % 2)) = 1 ]; then MEDIAN=$(( v[j] * 100 )); else MEDIAN=$(( (v[j - 1] + v[j]) * 50 )); fi
+}
+
 aggregate() {
-  local pi di k n sum dsucc v timedout
-  cell_val=(); avg=(); failed=(); ecs_val=(); best_idx=-1
+  local pi di k n sum v timedout
+  cell_val=(); avg=(); failed=(); ecs_val=(); dnssec_val=(); best_idx=-1
 
   for (( pi=0; pi<totalproviders; pi++ )); do
     n=0; sum=0; timedout=0
     for (( di=0; di<totaldomains; di++ )); do
       k=$(( di * totalproviders + pi ))
-      dsucc=${count_success[$k]:-0}
-      if [ "$dsucc" -gt 0 ]; then
-        v=$(( (${sum_time[$k]} * 100 + dsucc / 2) / dsucc ))
+      if [ -n "${samples[$k]:-}" ]; then
+        # shellcheck disable=SC2086 # word splitting of the sample list is intended
+        median ${samples[$k]}; v=$MEDIAN
         n=$((n + 1)); sum=$((sum + v))
       elif [ "${count_timeout[$k]:-0}" -gt 0 ]; then
         v=timeout; timedout=1
@@ -426,6 +474,16 @@ aggregate() {
 
     ecs_val[$pi]="n/a"
     [ -f "$TMP_DIR/ecs.$pi" ] && ecs_val[$pi]=$(<"$TMP_DIR/ecs.$pi")
+
+    # DNSSEC summary: pass, fail (a test failed), inconclusive (only "?" lines) or n/a.
+    dnssec_val[$pi]="n/a"
+    if [ "$DO_AUDIT" = 1 ]; then
+      [ -f "$TMP_DIR/dnssec.$pi" ] || echo "  ? audit did not complete" > "$TMP_DIR/dnssec.$pi"
+      if [ ! -s "$TMP_DIR/dnssec.$pi" ]; then dnssec_val[$pi]=pass
+      elif grep -q '^  - ' "$TMP_DIR/dnssec.$pi"; then dnssec_val[$pi]=fail
+      else dnssec_val[$pi]=inconclusive
+      fi
+    fi
   done
 }
 
@@ -501,8 +559,7 @@ print_audit() {
   local pi found=0
   [ "$DO_AUDIT" = 1 ] || return 0
   for (( pi=0; pi<totalproviders; pi++ )); do
-    [ -f "$TMP_DIR/dnssec.$pi" ] || echo "  ? audit did not complete" > "$TMP_DIR/dnssec.$pi"
-    [ -s "$TMP_DIR/dnssec.$pi" ] || continue
+    [ "${dnssec_val[$pi]}" = pass ] && continue
     if [ $found = 0 ]; then
       printf '\n%s--- DNSSEC Audit Failures ---%s\n' "$C_BOLD" "$C_RESET"
       echo "(- = failed, ? = inconclusive)"
@@ -512,6 +569,40 @@ print_audit() {
     cat "$TMP_DIR/dnssec.$pi"
   done
   [ $found = 1 ] || printf '\nGreat! All DNS responses were successfully authenticated using DNSSEC.\n'
+}
+
+# Sets SUMMARY to "name (ip): average, rating[, DNSSEC][, ECS]" for provider $1.
+summary_text() {
+  fmt "${avg[$1]}" ms; rate_provider "$1"
+  SUMMARY="${provider_names[$1]} (${provider_ips[$1]}): $FMT, $RATING"
+  case ${dnssec_val[$1]} in
+    pass) SUMMARY+=", validates DNSSEC" ;;
+    fail) SUMMARY+=", does not validate DNSSEC" ;;
+  esac
+  case ${ecs_val[$1]} in
+    Strict) SUMMARY+=", no ECS" ;;
+    Sent)   SUMMARY+=", sends ECS" ;;
+  esac
+}
+
+# One-line recommendation below the table, plus the system resolver for comparison.
+print_summary() {
+  local pi sys=-1
+  [ "$best_idx" -ge 0 ] || return 0
+  for (( pi=0; pi<totalproviders; pi++ )); do
+    case ${provider_names[$pi]} in System|System-v6) [ $sys -lt 0 ] && sys=$pi ;; esac
+  done
+  echo
+  summary_text "$best_idx"
+  if [ "${failed[$best_idx]}" -eq 0 ]; then
+    printf '%sFastest reliable resolver:%s %s%s%s\n' "$C_BOLD" "$C_RESET" "$C_CYAN" "$SUMMARY" "$C_RESET"
+  else
+    printf '%sNo resolver answered every domain.%s Best result: %s\n' "$C_BOLD" "$C_RESET" "$SUMMARY"
+  fi
+  if [ $sys -ge 0 ] && [ $sys != "$best_idx" ]; then
+    summary_text "$sys"
+    printf '%sYour current resolver:%s     %s\n' "$C_BOLD" "$C_RESET" "$SUMMARY"
+  fi
 }
 
 print_legend() {
@@ -554,11 +645,14 @@ json_val() {
 
 print_json() {
   local pi di first=1
-  printf '[\n'
+  printf '{\n  "version": "%s",\n  "timestamp": "%s",\n' "$VERSION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  printf '  "mode": "%s",\n  "repeat": %d,\n  "timeout": %d,\n  "statistic": "median",\n' \
+    "$mode" "$REPEAT_COUNT" "$TIMEOUT_SEC"
+  printf '  "results": [\n'
   for pi in $(sorted_order); do
     [ $first = 1 ] || printf ',\n'
     first=0
-    printf '  {"provider":"%s","ip":"%s","results":{' "${provider_names[$pi]}" "${provider_ips[$pi]}"
+    printf '    {"provider":"%s","ip":"%s","results":{' "${provider_names[$pi]}" "${provider_ips[$pi]}"
     for (( di=0; di<totaldomains; di++ )); do
       [ "$di" -eq 0 ] || printf ','
       printf '"%s":' "${domains_arr[$di]}"
@@ -567,9 +661,10 @@ print_json() {
     printf '},"average":'
     json_val "${avg[$pi]}"
     rate_provider "$pi"
-    printf ',"rating":"%s","privacy":"%s"}' "$RATING" "${ecs_val[$pi]}"
+    printf ',"failed":%d,"rating":"%s","privacy":"%s","dnssec":"%s"}' \
+      "${failed[$pi]}" "$RATING" "${ecs_val[$pi]}" "${dnssec_val[$pi]}"
   done
-  printf '\n]\n'
+  printf '\n  ]\n}\n'
 }
 
 parse_perf_args() {
@@ -604,6 +699,7 @@ parse_perf_args() {
       --quick)    DO_AUDIT=0; DO_IP=0 ;;
       --no-audit) DO_AUDIT=0 ;;
       --no-ip)    DO_IP=0 ;;
+      --no-system) DO_SYSTEM=0 ;;
       *) die_usage "unknown argument: $1" ;;
     esac
     shift
@@ -627,7 +723,7 @@ run_perf() {
   aggregate
 
   case "$format" in
-    table) print_table; print_audit; print_legend ;;
+    table) print_table; print_summary; print_audit; print_legend ;;
     csv)   print_delimited "," ;;
     tsv)   print_delimited $'\t' ;;
     json)  print_json ;;

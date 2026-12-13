@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Test stub for dig. Behaviour per resolver IP:
+#   1.1.1.1      validating, fast, no ECS; apple.com answers 10/50/12 ms on repeated calls
+#   8.8.8.8      only microsoft.com resolves, sends ECS, does not validate DNSSEC
+#   9.9.9.9      always times out
+#   192.0.2.53   the "system" resolver from tests/fixtures/resolv.conf
+#   others       resolve everything in 30+ ms, ECS test SERVFAIL, no DNSSEC validation
+ip="" dom="" type=A
+for a in "$@"; do
+  case $a in @*) ip=${a#@} ;; +*) ;; A|TXT|AAAA) type=$a ;; *) dom=$a ;; esac
+done
+[ -n "${STUB_LOG:-}" ] && echo "$ip $dom $type" >> "$STUB_LOG"
+
+ok() {
+  printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; flags: qr rd ra; QUERY: 1, ANSWER: 1\n\n'
+  printf ';; ANSWER SECTION:\n%s.\t60\tIN\t%s\t%s\n\n;; Query time: %s msec\n' "$dom" "$type" "$2" "$1"
+}
+status() {
+  printf ';; ->>HEADER<<- opcode: QUERY, status: %s, id: 1\n;; flags: qr rd ra; QUERY: 1, ANSWER: 0\n\n;; Query time: 5 msec\n' "$1"
+}
+
+case $ip in
+  9.9.9.9) echo ";; communications error to $ip#53: timed out"; echo ";; no servers could be reached"; exit 9 ;;
+esac
+
+case $dom in
+  o-o.myaddr.l.google.com)
+    case $ip in
+      1.1.1.1|192.0.2.53) ok 10 '"172.70.1.1"' ;;
+      8.8.8.8)            ok 10 '"edns0-client-subnet 203.0.113.0/24"' ;;
+      *)                  status SERVFAIL ;;
+    esac
+    exit 0 ;;
+  *.dnscheck.tools)
+    case $ip in
+      1.1.1.1|192.0.2.53)
+        case $dom in
+          [0-9a-f]*-*.test-alg*) status SERVFAIL ;;  # <random>-<option>: bogus, must be rejected
+          [0-9a-f]*.test-alg*)   ok 20 '"ok"' ;;
+          *)                     status NXDOMAIN ;;
+        esac ;;
+      *) ok 20 '"ok"' ;;
+    esac
+    exit 0 ;;
+esac
+
+case $ip in
+  1.1.1.1)
+    if [ "$dom" = apple.com ] && [ -n "${STUB_STATE:-}" ]; then
+      n=$(cat "$STUB_STATE/apple" 2>/dev/null || echo 0); echo $((n + 1)) > "$STUB_STATE/apple"
+      case $n in 0) ok 10 1.2.3.4 ;; 1) ok 50 1.2.3.4 ;; *) ok 12 1.2.3.4 ;; esac
+    else
+      ok 12 1.2.3.4
+    fi ;;
+  8.8.8.8)    if [ "$dom" = microsoft.com ]; then ok 1 1.2.3.4; else status SERVFAIL; fi ;;
+  192.0.2.53) ok 25 1.2.3.4 ;;
+  *)          ok $((30 + ${#dom})) 1.2.3.4 ;;
+esac
