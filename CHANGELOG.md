@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.3.1 - 2026-12-13
+
+### Security
+- IPv6 addresses of the system resolver are validated strictly; malformed `resolv.conf`,
+  `scutil` or `resolvectl` entries can no longer reach the table, CSV/JSON or the terminal.
+- The nameserver list is no longer subject to filename (glob) expansion.
+- Extended DNS error text from servers is stripped of control characters in `check -v`.
+- `--help` and the README list which third parties the benchmark contacts and how to turn it off.
+- README: `curl -fsSL` (no HTML error pages piped into bash) and a download-and-inspect path
+  pinned to a release tag.
+- CI: `actions/checkout` pinned to a commit SHA, `persist-credentials: false`, job timeouts and
+  a concurrency group.
+
 ## 2.3.0 - 2026-12-13
 
 ### Added
